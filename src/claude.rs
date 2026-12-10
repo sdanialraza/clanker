@@ -1,6 +1,8 @@
+use std::fmt::{self, Display, Formatter};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
@@ -8,10 +10,12 @@ use serde_json::json;
 use tokio::fs;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::time::timeout;
 
 use crate::usage::{Usage, UsageLog};
 
-const ALLOWED_TOOLS: &str = "WebSearch,WebFetch";
+const ALLOWED_TOOLS: &str = "WebSearch";
+const REPLY_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 const MODEL_ALIASES: [&str; 4] = ["haiku", "sonnet", "opus", "fable"];
 
 pub fn parse_model(model: &str) -> Result<String> {
@@ -130,6 +134,21 @@ impl TurnResult {
 	}
 }
 
+#[derive(Debug)]
+struct TimedOut;
+
+impl Display for TimedOut {
+	fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+		write!(
+			formatter,
+			"Claude took longer than {} seconds to reply",
+			REPLY_TIMEOUT.as_secs()
+		)
+	}
+}
+
+impl std::error::Error for TimedOut {}
+
 struct Process {
 	_child: Child,
 	stdin: ChildStdin,
@@ -210,6 +229,7 @@ impl Claude {
 				self.exchange(&message).await?
 			}
 			Ok(result) => result,
+			Err(error) if error.is::<TimedOut>() => return Err(error),
 			Err(error) => {
 				eprintln!("claude crashed, restarting it: {error:#}");
 				self.exchange(&message).await?
@@ -242,7 +262,10 @@ impl Claude {
 			None => self.spawn()?,
 		};
 
-		let result = process.exchange(message).await?;
+		let result = timeout(REPLY_TIMEOUT, process.exchange(message))
+			.await
+			.map_err(|_| TimedOut)??;
+
 		self.process = Some(process);
 
 		Ok(result)

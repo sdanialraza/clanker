@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use anyhow::Result;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -17,6 +19,7 @@ const GREETINGS: [&str; 3] = ["hello", "hey", "hi"];
 const MAX_IMAGES_PER_MESSAGE: usize = 4;
 const CLAUDE_MAX_BASE64_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = CLAUDE_MAX_BASE64_IMAGE_BYTES / 4 * 3;
+const IMAGE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15);
 const SUPPORTED_IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 pub struct Handler {
@@ -25,18 +28,50 @@ pub struct Handler {
 	http: reqwest::Client,
 }
 
-fn is_greeting(content: &str, name: &str) -> bool {
+fn text_after_greeting(content: &str) -> Option<String> {
 	let content = content.to_lowercase();
-	let name = name.to_lowercase();
 
-	GREETINGS.iter().any(|greeting| {
+	GREETINGS.iter().find_map(|greeting| {
 		content
 			.strip_prefix(greeting)
 			.filter(|rest| rest.starts_with([',', ' ']))
-			.map(|rest| rest.trim_start_matches([',', ' ']))
-			.and_then(|rest| rest.strip_prefix(&name))
-			.is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+			.map(|rest| rest.trim_start_matches([',', ' ']).to_owned())
 	})
+}
+
+fn starts_with_name(text: &str, name: &str) -> bool {
+	text.strip_prefix(&name.to_lowercase())
+		.is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+}
+
+async fn is_addressed_to_bot(context: &Context, message: &Message) -> bool {
+	let (id, name) = {
+		let user = context.cache.current_user();
+		(user.id, user.name.clone())
+	};
+
+	if message.mentions_user_id(id) {
+		return true;
+	}
+
+	let Some(text) = text_after_greeting(&message.content) else {
+		return false;
+	};
+
+	if starts_with_name(&text, &name) {
+		return true;
+	}
+
+	let Some(guild_id) = message.guild_id else {
+		return false;
+	};
+
+	guild_id
+		.member(context, id)
+		.await
+		.ok()
+		.and_then(|member| member.nick)
+		.is_some_and(|nickname| starts_with_name(&text, &nickname))
 }
 
 fn author_name(message: &Message) -> &str {
@@ -65,8 +100,11 @@ fn image_urls(message: &Message) -> impl Iterator<Item = &str> {
 		.map(|attachment| attachment.url.as_str());
 
 	let embeds = message.embeds.iter().flat_map(|embed| {
-		let image = embed.image.as_ref().map(|image| image.url.as_str());
-		let thumbnail = embed.thumbnail.as_ref().map(|thumbnail| thumbnail.url.as_str());
+		let image = embed.image.as_ref().and_then(|image| image.proxy_url.as_deref());
+		let thumbnail = embed
+			.thumbnail
+			.as_ref()
+			.and_then(|thumbnail| thumbnail.proxy_url.as_deref());
 		image.into_iter().chain(thumbnail)
 	});
 
@@ -110,12 +148,12 @@ async fn reply(context: &Context, message: &Message, content: String) -> serenit
 }
 
 impl Handler {
-	pub fn new(claude: Claude, usage_log: UsageLog) -> Self {
-		Self {
+	pub fn new(claude: Claude, usage_log: UsageLog) -> Result<Self> {
+		Ok(Self {
 			claude: Mutex::new(claude),
 			usage_log,
-			http: reqwest::Client::new(),
-		}
+			http: reqwest::Client::builder().timeout(IMAGE_DOWNLOAD_TIMEOUT).build()?,
+		})
 	}
 
 	async fn images(&self, message: &Message) -> Vec<Block> {
@@ -236,12 +274,7 @@ impl EventHandler for Handler {
 			return;
 		}
 
-		let (id, name) = {
-			let user = context.cache.current_user();
-			(user.id, user.name.clone())
-		};
-
-		if !message.mentions_user_id(id) && !is_greeting(&message.content, &name) {
+		if !is_addressed_to_bot(&context, &message).await {
 			return;
 		}
 
@@ -280,6 +313,10 @@ impl EventHandler for Handler {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	fn is_greeting(content: &str, name: &str) -> bool {
+		text_after_greeting(content).is_some_and(|text| starts_with_name(&text, name))
+	}
 
 	#[test]
 	fn greetings() {

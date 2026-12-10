@@ -49,7 +49,7 @@ docker compose exec clanker cat /data/usage.jsonl
 
 ## Security
 
-Claude only has the `WebSearch` and `WebFetch` tools, ignores settings files and MCP servers, and never sees the
+Claude only has the `WebSearch` tool, ignores settings files and MCP servers, and never sees the
 Discord token. As a second layer, the container runs as a non-root user with a read-only filesystem, no Linux
 capabilities and `no-new-privileges`; only the `data` volume and `/tmp` are writable.
 

@@ -36,7 +36,7 @@ async fn main() -> Result<()> {
 
 	let mut client = Client::builder(token, intents)
 		.activity(ActivityData::custom("Awaiting your prompts"))
-		.event_handler(Handler::new(claude, usage_log))
+		.event_handler(Handler::new(claude, usage_log)?)
 		.await?;
 
 	client.start().await?;
