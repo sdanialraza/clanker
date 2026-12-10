@@ -3,3 +3,6 @@ target
 
 # Environment Variables
 .env
+
+# Local bot data (sessions, usage log)
+data

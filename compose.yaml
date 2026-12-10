@@ -1,0 +1,23 @@
+services:
+  clanker:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    # Reaps the claude processes the bot starts.
+    init: true
+    volumes:
+      - data:/data
+    # Lock the container down: no root, no capabilities, nothing writable but /data and /tmp.
+    user: node
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1g
+
+volumes:
+  data:
