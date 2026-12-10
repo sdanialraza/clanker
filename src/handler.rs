@@ -1,6 +1,4 @@
-use std::sync::Arc;
-
-use anyhow::{Error, Result};
+use anyhow::Result;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serenity::all::{
@@ -8,39 +6,30 @@ use serenity::all::{
 	CreateCommand, CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage, EditInteractionResponse,
 	EventHandler, Interaction, InteractionContext, Message, MessageFlags, Ready, async_trait,
 };
+use tokio::sync::Mutex;
 
-use crate::claude::{Block, usage_summary};
-use crate::{BotState, State};
+use crate::claude::{Block, Claude};
+use crate::usage::UsageLog;
 
-/// Discord's message length limit, in characters.
-const MAX_LENGTH: usize = 2000;
+const DISCORD_MESSAGE_LIMIT: usize = 2000;
+const GREETINGS: [&str; 3] = ["hello", "hey", "hi"];
 
-/// Images per Discord message that are passed on to Claude.
-const MAX_IMAGES: usize = 4;
+const MAX_IMAGES_PER_MESSAGE: usize = 4;
+const CLAUDE_MAX_BASE64_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = CLAUDE_MAX_BASE64_IMAGE_BYTES / 4 * 3;
+const SUPPORTED_IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
-/// Claude accepts images up to 5 MB once base64-encoded, which is about 3.75 MB raw.
-const MAX_IMAGE_BYTES: usize = 3_750_000;
-
-const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
-
-pub struct Handler;
-
-async fn state(context: &Context) -> Result<Arc<BotState>> {
-	context
-		.data
-		.read()
-		.await
-		.get::<State>()
-		.cloned()
-		.ok_or_else(|| Error::msg("Could not get the bot state!"))
+pub struct Handler {
+	claude: Mutex<Claude>,
+	usage_log: UsageLog,
+	http: reqwest::Client,
 }
 
-/// Whether a message starts with a greeting followed by the bot's name, like "hey, clanker".
 fn is_greeting(content: &str, name: &str) -> bool {
 	let content = content.to_lowercase();
 	let name = name.to_lowercase();
 
-	["hello", "hey", "hi"].iter().any(|greeting| {
+	GREETINGS.iter().any(|greeting| {
 		content
 			.strip_prefix(greeting)
 			.filter(|rest| rest.starts_with([',', ' ']))
@@ -50,7 +39,6 @@ fn is_greeting(content: &str, name: &str) -> bool {
 	})
 }
 
-/// The name people see: server nickname, then display name, then username.
 fn author_name(message: &Message) -> &str {
 	message
 		.member
@@ -59,44 +47,33 @@ fn author_name(message: &Message) -> &str {
 		.unwrap_or_else(|| message.author.display_name())
 }
 
-/// Cuts a reply down to Discord's limit. The prompt asks for short replies; this is the fallback.
 fn truncate(text: &str) -> String {
-	if text.chars().count() <= MAX_LENGTH {
+	if text.chars().count() <= DISCORD_MESSAGE_LIMIT {
 		return text.to_owned();
 	}
 
-	let mut cut: String = text.chars().take(MAX_LENGTH - 1).collect();
-	cut.push('…');
-	cut
+	let mut truncated: String = text.chars().take(DISCORD_MESSAGE_LIMIT - 1).collect();
+	truncated.push('…');
+	truncated
 }
 
-/// Downloads the images attached or embedded in a message, skipping any Claude can't take.
-async fn images(http: &reqwest::Client, message: &Message) -> Vec<Block> {
+fn image_urls(message: &Message) -> impl Iterator<Item = &str> {
 	let attachments = message
 		.attachments
 		.iter()
 		.filter(|attachment| attachment.dimensions().is_some())
-		.map(|attachment| attachment.url.clone());
+		.map(|attachment| attachment.url.as_str());
 
 	let embeds = message.embeds.iter().flat_map(|embed| {
-		let image = embed.image.as_ref().map(|image| image.url.clone());
-		let thumbnail = embed.thumbnail.as_ref().map(|thumbnail| thumbnail.url.clone());
+		let image = embed.image.as_ref().map(|image| image.url.as_str());
+		let thumbnail = embed.thumbnail.as_ref().map(|thumbnail| thumbnail.url.as_str());
 		image.into_iter().chain(thumbnail)
 	});
 
-	let mut blocks = Vec::new();
-
-	for url in attachments.chain(embeds).take(MAX_IMAGES) {
-		match download(http, &url).await {
-			Ok(block) => blocks.push(block),
-			Err(error) => eprintln!("Skipped image {url}: {error}"),
-		}
-	}
-
-	blocks
+	attachments.chain(embeds).take(MAX_IMAGES_PER_MESSAGE)
 }
 
-async fn download(http: &reqwest::Client, url: &str) -> Result<Block> {
+async fn download_image(http: &reqwest::Client, url: &str) -> Result<Block> {
 	let response = http.get(url).send().await?.error_for_status()?;
 
 	let media_type = response
@@ -105,42 +82,67 @@ async fn download(http: &reqwest::Client, url: &str) -> Result<Block> {
 		.and_then(|value| value.to_str().ok())
 		.and_then(|value| value.split(';').next())
 		.map(|value| value.trim().to_lowercase())
-		.filter(|value| IMAGE_TYPES.contains(&value.as_str()))
-		.ok_or_else(|| Error::msg("not a supported image type"))?;
-
-	if response
-		.content_length()
-		.is_some_and(|length| length > MAX_IMAGE_BYTES as u64)
-	{
-		anyhow::bail!("too large");
-	}
+		.filter(|value| SUPPORTED_IMAGE_TYPES.contains(&value.as_str()))
+		.ok_or_else(|| anyhow::anyhow!("unsupported image type"))?;
 
 	let bytes = response.bytes().await?;
 
 	if bytes.len() > MAX_IMAGE_BYTES {
-		anyhow::bail!("too large");
+		anyhow::bail!("image is over {MAX_IMAGE_BYTES} bytes");
 	}
 
-	Ok(Block::image(media_type, BASE64.encode(bytes)))
+	Ok(Block::base64_image(media_type, BASE64.encode(bytes)))
+}
+
+async fn reply(context: &Context, message: &Message, content: String) -> serenity::Result<Message> {
+	let delete = CreateButton::new(message.author.id.to_string())
+		.label("Delete")
+		.style(ButtonStyle::Danger);
+
+	let builder = CreateMessage::new()
+		.allowed_mentions(CreateAllowedMentions::new())
+		.button(delete)
+		.content(content)
+		.flags(MessageFlags::SUPPRESS_EMBEDS)
+		.reference_message(message);
+
+	message.channel_id.send_message(context, builder).await
 }
 
 impl Handler {
-	async fn command_create(context: &Context, command: &CommandInteraction) -> Result<()> {
-		let state = state(context).await?;
+	pub fn new(claude: Claude, usage_log: UsageLog) -> Self {
+		Self {
+			claude: Mutex::new(claude),
+			usage_log,
+			http: reqwest::Client::new(),
+		}
+	}
 
+	async fn images(&self, message: &Message) -> Vec<Block> {
+		let mut images = Vec::new();
+
+		for url in image_urls(message) {
+			match download_image(&self.http, url).await {
+				Ok(image) => images.push(image),
+				Err(error) => eprintln!("Skipped image {url}: {error}"),
+			}
+		}
+
+		images
+	}
+
+	async fn command_create(&self, context: &Context, command: &CommandInteraction) -> Result<()> {
 		match command.data.name.as_str() {
 			"clear-history" => {
-				// Waiting for an in-progress reply can take longer than Discord's 3 second window.
 				command.defer(context).await?;
-
-				state.claude.lock().await.reset().await;
+				self.claude.lock().await.reset().await;
 
 				let response = EditInteractionResponse::new().content("Cleared the chat history!");
 				command.edit_response(context, response).await?;
 			}
 			"usage" => {
 				let message = CreateInteractionResponseMessage::new()
-					.content(usage_summary(&state.data_dir).await)
+					.content(self.usage_log.summary().await)
 					.ephemeral(true);
 
 				command
@@ -163,21 +165,18 @@ impl Handler {
 		Ok(())
 	}
 
-	async fn message_create(context: &Context, message: &Message) -> Result<()> {
-		// Keeps showing "typing..." until dropped, however long Claude takes.
+	async fn message_create(&self, context: &Context, message: &Message) -> Result<()> {
 		let _typing = message.channel_id.start_typing(&context.http);
-
-		let state = state(context).await?;
 		let mut blocks = Vec::new();
 
-		if let Some(reply) = &message.referenced_message {
+		if let Some(replied_to) = &message.referenced_message {
 			blocks.push(Block::text(format!(
 				"(Replying to {}: {})",
-				author_name(reply),
-				reply.content_safe(&context.cache)
+				author_name(replied_to),
+				replied_to.content_safe(&context.cache)
 			)));
 
-			blocks.extend(images(&state.http, reply).await);
+			blocks.extend(self.images(replied_to).await);
 		}
 
 		let author = author_name(message);
@@ -186,28 +185,17 @@ impl Handler {
 			"{author}: {}",
 			message.content_safe(&context.cache)
 		)));
-		blocks.extend(images(&state.http, message).await);
+		blocks.extend(self.images(message).await);
 
-		let response = state.claude.lock().await.send(&blocks, author).await?;
+		let response = self.claude.lock().await.send(&blocks, author).await?;
 
-		let response = if response.trim().is_empty() {
+		let content = if response.trim().is_empty() {
 			"-# (empty)".into()
 		} else {
 			truncate(&response)
 		};
 
-		let button = CreateButton::new(message.author.id.to_string())
-			.label("Delete")
-			.style(ButtonStyle::Danger);
-
-		let builder = CreateMessage::new()
-			.allowed_mentions(CreateAllowedMentions::new())
-			.button(button)
-			.content(response)
-			.flags(MessageFlags::SUPPRESS_EMBEDS)
-			.reference_message(message);
-
-		message.channel_id.send_message(context, builder).await?;
+		reply(context, message, content).await?;
 
 		Ok(())
 	}
@@ -217,27 +205,29 @@ impl Handler {
 impl EventHandler for Handler {
 	async fn interaction_create(&self, context: Context, interaction: Interaction) {
 		let result = match &interaction {
-			Interaction::Command(command) => Self::command_create(&context, command).await,
+			Interaction::Command(command) => self.command_create(&context, command).await,
 			Interaction::Component(component) => Self::component_create(&context, component).await,
 			_ => return,
 		};
 
-		if let Err(error) = result {
-			let message = CreateInteractionResponseMessage::new()
-				.content(format!(":no_entry_sign: {error}"))
-				.ephemeral(true);
+		let Err(error) = result else {
+			return;
+		};
 
-			let response = CreateInteractionResponse::Message(message);
+		let message = CreateInteractionResponseMessage::new()
+			.content(format!(":no_entry_sign: {error}"))
+			.ephemeral(true);
 
-			let result = match &interaction {
-				Interaction::Command(command) => command.create_response(&context, response).await,
-				Interaction::Component(component) => component.create_response(&context, response).await,
-				_ => return,
-			};
+		let response = CreateInteractionResponse::Message(message);
 
-			if result.is_err() {
-				eprintln!("An error occurred: {error}");
-			}
+		let responded = match &interaction {
+			Interaction::Command(command) => command.create_response(&context, response).await,
+			Interaction::Component(component) => component.create_response(&context, response).await,
+			_ => return,
+		};
+
+		if responded.is_err() {
+			eprintln!("An error occurred: {error}");
 		}
 	}
 
@@ -255,35 +245,22 @@ impl EventHandler for Handler {
 			return;
 		}
 
-		if let Err(error) = Self::message_create(&context, &message).await {
-			let button = CreateButton::new(message.author.id.to_string())
-				.label("Delete")
-				.style(ButtonStyle::Danger);
-
-			let builder = CreateMessage::new()
-				.allowed_mentions(CreateAllowedMentions::new())
-				.button(button)
-				.content(truncate(&format!(":no_entry_sign: {error}")))
-				.flags(MessageFlags::SUPPRESS_EMBEDS)
-				.reference_message(&message);
-
-			if message.channel_id.send_message(&context, builder).await.is_err() {
-				eprintln!("An error occurred: {error}");
-			}
+		if let Err(error) = self.message_create(&context, &message).await
+			&& reply(&context, &message, truncate(&format!(":no_entry_sign: {error}")))
+				.await
+				.is_err()
+		{
+			eprintln!("An error occurred: {error}");
 		}
 	}
 
 	async fn ready(&self, context: Context, ready: Ready) {
-		match state(&context).await {
-			Ok(state) => state
-				.claude
-				.lock()
-				.await
-				.set_identity(&ready.user.name, &ready.user.id.to_string()),
-			Err(error) => eprintln!("{error}"),
-		}
+		self.claude
+			.lock()
+			.await
+			.set_identity(&ready.user.name, &ready.user.id.to_string());
 
-		let commands = [
+		let commands = vec![
 			CreateCommand::new("clear-history")
 				.add_context(InteractionContext::Guild)
 				.description("Clears the chat history"),
@@ -292,7 +269,7 @@ impl EventHandler for Handler {
 				.description("Shows how much the bot was used in the last 24 hours"),
 		];
 
-		if let Err(error) = Command::set_global_commands(&context, commands.to_vec()).await {
+		if let Err(error) = Command::set_global_commands(&context, commands).await {
 			eprintln!("Could not register slash commands: {error}");
 		}
 
@@ -319,9 +296,10 @@ mod tests {
 	#[test]
 	fn truncation() {
 		assert_eq!(truncate("short"), "short");
-		let long = "é".repeat(MAX_LENGTH + 10);
-		let cut = truncate(&long);
-		assert_eq!(cut.chars().count(), MAX_LENGTH);
-		assert!(cut.ends_with('…'));
+
+		let truncated = truncate(&"é".repeat(DISCORD_MESSAGE_LIMIT + 10));
+
+		assert_eq!(truncated.chars().count(), DISCORD_MESSAGE_LIMIT);
+		assert!(truncated.ends_with('…'));
 	}
 }

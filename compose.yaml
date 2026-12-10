@@ -3,11 +3,9 @@ services:
     build: .
     restart: unless-stopped
     env_file: .env
-    # Reaps the claude processes the bot starts.
     init: true
     volumes:
       - data:/data
-    # Lock the container down: no root, no capabilities, nothing writable but /data and /tmp.
     user: node
     read_only: true
     tmpfs:

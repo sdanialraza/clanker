@@ -1,37 +1,44 @@
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use tokio::fs::{self, OpenOptions};
+use serde_json::json;
+use tokio::fs;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-/// The only tools Claude gets. No shell, file or code tools.
-const TOOLS: &str = "WebSearch,WebFetch";
+use crate::usage::{Usage, UsageLog};
 
-pub struct Config {
-	pub model: String,
-	pub max_turns: Option<u32>,
-	pub data_dir: PathBuf,
+const ALLOWED_TOOLS: &str = "WebSearch,WebFetch";
+const MODEL_ALIASES: [&str; 4] = ["haiku", "sonnet", "opus", "fable"];
+
+pub fn parse_model(model: &str) -> Result<String> {
+	let model = model.trim();
+	let without_context_suffix = model.strip_suffix("[1m]").unwrap_or(model);
+
+	if MODEL_ALIASES.contains(&without_context_suffix) || without_context_suffix.starts_with("claude-") {
+		Ok(model.to_owned())
+	} else {
+		anyhow::bail!(
+			"CLAUDE_MODEL must be a Claude model alias ({}) or ID (claude-...)",
+			MODEL_ALIASES.join(", ")
+		)
+	}
 }
 
-/// A content block of a user message, in the Messages API format the CLI accepts on stdin.
 #[derive(Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "lowercase")]
 pub enum Block {
 	Text { text: String },
 	Image { source: ImageSource },
 }
 
 #[derive(Serialize)]
-pub struct ImageSource {
-	#[serde(rename = "type")]
-	kind: &'static str,
-	media_type: String,
-	data: String,
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum ImageSource {
+	Base64 { media_type: String, data: String },
 }
 
 impl Block {
@@ -39,178 +46,225 @@ impl Block {
 		Self::Text { text: text.into() }
 	}
 
-	pub fn image(media_type: String, data: String) -> Self {
+	pub fn base64_image(media_type: String, data: String) -> Self {
 		Self::Image {
-			source: ImageSource {
-				kind: "base64",
-				media_type,
-				data,
-			},
+			source: ImageSource::Base64 { media_type, data },
 		}
 	}
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum Event {
-	Result(ResultEvent),
+enum OutputLine {
+	Result(TurnResult),
 	#[serde(other)]
 	Other,
 }
 
 #[derive(Deserialize)]
-struct ResultEvent {
+struct TurnResult {
 	is_error: bool,
 	subtype: String,
 	result: Option<String>,
 	session_id: Option<String>,
-	num_turns: u32,
+	num_turns: u64,
 	duration_ms: u64,
 	#[serde(default)]
 	total_cost_usd: f64,
 	#[serde(default)]
-	usage: Value,
+	usage: TokenUsage,
 	#[serde(default)]
 	errors: Vec<String>,
 	startup_failure_reason: Option<String>,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TokenUsage {
+	input_tokens: u64,
+	output_tokens: u64,
+	cache_read_input_tokens: u64,
+	cache_creation_input_tokens: u64,
+	server_tool_use: ServerToolUse,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ServerToolUse {
+	web_search_requests: u64,
+}
+
+impl TurnResult {
+	fn saved_session_is_gone(&self) -> bool {
+		self.startup_failure_reason.as_deref() == Some("resume_target_not_found")
+	}
+
+	fn to_usage(&self, model: &str, author: &str) -> Usage {
+		Usage {
+			author: author.to_owned(),
+			model: model.to_owned(),
+			ok: !self.is_error,
+			turns: self.num_turns,
+			duration_ms: self.duration_ms,
+			input_tokens: self.usage.input_tokens,
+			cache_read_tokens: self.usage.cache_read_input_tokens,
+			cache_write_tokens: self.usage.cache_creation_input_tokens,
+			output_tokens: self.usage.output_tokens,
+			web_searches: self.usage.server_tool_use.web_search_requests,
+			api_equivalent_usd: self.total_cost_usd,
+		}
+	}
+
+	fn into_reply(self) -> Result<String> {
+		if !self.is_error {
+			return Ok(self.result.unwrap_or_default());
+		}
+
+		let detail = if self.errors.is_empty() {
+			self.result.unwrap_or(self.subtype)
+		} else {
+			self.errors.join("; ")
+		};
+
+		anyhow::bail!("Claude error: {detail}")
+	}
+}
+
 struct Process {
-	child: Child,
+	_child: Child,
 	stdin: ChildStdin,
 	stdout: Lines<BufReader<ChildStdout>>,
 }
 
-/// One long-lived `claude` process holding the bot's single, global conversation.
-///
-/// Messages are written to its stdin as stream-json and answered one at a time, so the
-/// conversation stays in order. The session ID is saved to disk so a restart resumes it.
+impl Process {
+	async fn exchange(&mut self, message: &str) -> Result<TurnResult> {
+		self.stdin.write_all(format!("{message}\n").as_bytes()).await?;
+		self.stdin.flush().await?;
+
+		while let Some(line) = self.stdout.next_line().await? {
+			if let Ok(OutputLine::Result(result)) = serde_json::from_str(&line) {
+				return Ok(result);
+			}
+		}
+
+		anyhow::bail!("claude exited unexpectedly")
+	}
+}
+
 pub struct Claude {
-	config: Config,
+	model: String,
+	max_turns: Option<u32>,
 	system_prompt: String,
-	process: Option<Process>,
+	workdir: PathBuf,
+	session_file: PathBuf,
 	session_id: Option<String>,
+	process: Option<Process>,
+	usage_log: UsageLog,
 }
 
 impl Claude {
-	pub async fn new(config: Config) -> Result<Self> {
-		fs::create_dir_all(&config.data_dir)
-			.await
-			.with_context(|| format!("Could not create {}", config.data_dir.display()))?;
+	pub async fn new(model: String, max_turns: Option<u32>, data_dir: &Path, usage_log: UsageLog) -> Result<Self> {
+		let workdir = data_dir.join("workdir");
 
-		let session_id = fs::read_to_string(config.data_dir.join("session"))
+		fs::create_dir_all(&workdir)
+			.await
+			.with_context(|| format!("Could not create {}", workdir.display()))?;
+
+		let session_file = data_dir.join("session");
+
+		let session_id = fs::read_to_string(&session_file)
 			.await
 			.ok()
 			.map(|id| id.trim().to_owned())
 			.filter(|id| !id.is_empty());
 
 		Ok(Self {
-			config,
+			model,
+			max_turns,
 			system_prompt: String::new(),
-			process: None,
+			workdir,
+			session_file,
 			session_id,
+			process: None,
+			usage_log,
 		})
 	}
 
-	/// Fills in the bot's identity. Takes effect the next time the process starts.
 	pub fn set_identity(&mut self, name: &str, id: &str) {
 		self.system_prompt = include_str!("../assets/prompt.txt")
 			.replace("$name", name)
 			.replace("$id", id);
 	}
 
-	/// Sends one user message and returns Claude's reply.
 	pub async fn send(&mut self, blocks: &[Block], author: &str) -> Result<String> {
-		let line = json!({
+		let message = json!({
 			"type": "user",
 			"message": { "role": "user", "content": blocks },
 		})
 		.to_string();
 
-		// A second attempt covers a crashed process or a saved session that no longer exists.
-		for attempt in 0..2 {
-			if self.process.is_none() {
-				self.spawn()?;
-			}
-
-			let result = match self.request(&line).await {
-				Ok(result) => result,
-				Err(error) if attempt == 0 => {
-					eprintln!("Claude process failed, restarting it: {error:#}");
-					self.kill().await;
-					continue;
-				}
-				Err(error) => return Err(error),
-			};
-
-			if let Some(reason) = &result.startup_failure_reason
-				&& self.session_id.is_some()
-				&& attempt == 0
-			{
-				eprintln!("Could not resume the saved session ({reason}), starting a new one");
+		let result = match self.exchange(&message).await {
+			Ok(result) if result.saved_session_is_gone() => {
+				eprintln!("The saved session no longer exists, starting a new one");
 				self.reset().await;
-				continue;
+				self.exchange(&message).await?
 			}
-
-			if let Some(id) = &result.session_id
-				&& self.session_id.as_ref() != Some(id)
-			{
-				self.save_session(id.clone()).await;
+			Ok(result) => result,
+			Err(error) => {
+				eprintln!("claude crashed, restarting it: {error:#}");
+				self.exchange(&message).await?
 			}
+		};
 
-			self.log_usage(&result, author).await;
-
-			if result.is_error {
-				let detail = if result.errors.is_empty() {
-					result.result.unwrap_or(result.subtype)
-				} else {
-					result.errors.join("; ")
-				};
-
-				anyhow::bail!("Claude error: {detail}");
-			}
-
-			return Ok(result.result.unwrap_or_default());
+		if let Some(id) = &result.session_id {
+			self.remember_session(id).await;
 		}
 
-		anyhow::bail!("Could not reach Claude, try again")
+		self.usage_log.record(result.to_usage(&self.model, author)).await;
+
+		result.into_reply()
 	}
 
-	/// Forgets the conversation: the next message starts a new session.
 	pub async fn reset(&mut self) {
-		self.kill().await;
+		self.process = None;
 		self.session_id = None;
 
-		if let Err(error) = fs::remove_file(self.config.data_dir.join("session")).await
-			&& error.kind() != std::io::ErrorKind::NotFound
+		if let Err(error) = fs::remove_file(&self.session_file).await
+			&& error.kind() != ErrorKind::NotFound
 		{
-			eprintln!("Could not delete the saved session: {error}");
+			eprintln!("Could not delete {}: {error}", self.session_file.display());
 		}
 	}
 
-	fn spawn(&mut self) -> Result<()> {
-		let workdir = self.config.data_dir.join("workdir");
-		std::fs::create_dir_all(&workdir)?;
+	async fn exchange(&mut self, message: &str) -> Result<TurnResult> {
+		let mut process = match self.process.take() {
+			Some(process) => process,
+			None => self.spawn()?,
+		};
 
+		let result = process.exchange(message).await?;
+		self.process = Some(process);
+
+		Ok(result)
+	}
+
+	fn spawn(&self) -> Result<Process> {
 		let mut command = Command::new("claude");
 
 		command
 			.args(["--print", "--verbose"])
 			.args(["--input-format", "stream-json", "--output-format", "stream-json"])
-			.args(["--model", &self.config.model])
+			.args(["--model", &self.model])
 			.args(["--system-prompt", &self.system_prompt])
-			.args(["--tools", TOOLS, "--allowedTools", TOOLS])
-			// Ignore any settings, hooks or MCP servers that might be lying around.
+			.args(["--tools", ALLOWED_TOOLS, "--allowedTools", ALLOWED_TOOLS])
 			.args(["--setting-sources", "", "--strict-mcp-config"])
-			.current_dir(&workdir)
-			// Claude has no tool that could read it, but it has no reason to see the token either.
+			.current_dir(&self.workdir)
 			.env_remove("DISCORD_TOKEN")
 			.stdin(Stdio::piped())
 			.stdout(Stdio::piped())
-			.stderr(Stdio::inherit())
 			.kill_on_drop(true);
 
-		if let Some(max_turns) = self.config.max_turns {
+		if let Some(max_turns) = self.max_turns {
 			command.args(["--max-turns", &max_turns.to_string()]);
 		}
 
@@ -222,121 +276,25 @@ impl Claude {
 			.spawn()
 			.context("Could not start the claude CLI, is it installed?")?;
 
-		let stdin = child.stdin.take().context("No stdin for claude")?;
-		let stdout = child.stdout.take().context("No stdout for claude")?;
+		let stdin = child.stdin.take().context("claude has no stdin")?;
+		let stdout = child.stdout.take().context("claude has no stdout")?;
 
-		self.process = Some(Process {
-			child,
+		Ok(Process {
+			_child: child,
 			stdin,
 			stdout: BufReader::new(stdout).lines(),
-		});
-
-		Ok(())
+		})
 	}
 
-	async fn request(&mut self, line: &str) -> Result<ResultEvent> {
-		let process = self.process.as_mut().context("Claude is not running")?;
-
-		process.stdin.write_all(line.as_bytes()).await?;
-		process.stdin.write_all(b"\n").await?;
-		process.stdin.flush().await?;
-
-		while let Some(line) = process.stdout.next_line().await? {
-			if let Ok(Event::Result(result)) = serde_json::from_str(&line) {
-				return Ok(result);
-			}
+	async fn remember_session(&mut self, id: &str) {
+		if self.session_id.as_deref() == Some(id) {
+			return;
 		}
 
-		anyhow::bail!("claude exited unexpectedly")
-	}
-
-	async fn kill(&mut self) {
-		if let Some(mut process) = self.process.take() {
-			let _ = process.child.kill().await;
-		}
-	}
-
-	async fn save_session(&mut self, id: String) {
-		if let Err(error) = fs::write(self.config.data_dir.join("session"), &id).await {
-			eprintln!("Could not save the session ID: {error}");
+		if let Err(error) = fs::write(&self.session_file, id).await {
+			eprintln!("Could not write {}: {error}", self.session_file.display());
 		}
 
-		self.session_id = Some(id);
+		self.session_id = Some(id.to_owned());
 	}
-
-	/// Appends one line per message to `usage.jsonl`, for working out sensible limits.
-	async fn log_usage(&self, result: &ResultEvent, author: &str) {
-		let usage = &result.usage;
-
-		let entry = json!({
-			"time": SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default(),
-			"author": author,
-			"model": self.config.model,
-			"ok": !result.is_error,
-			"turns": result.num_turns,
-			"duration_ms": result.duration_ms,
-			"input_tokens": usage["input_tokens"],
-			"cache_read_tokens": usage["cache_read_input_tokens"],
-			"cache_write_tokens": usage["cache_creation_input_tokens"],
-			"output_tokens": usage["output_tokens"],
-			"web_searches": usage["server_tool_use"]["web_search_requests"],
-			"api_equivalent_usd": result.total_cost_usd,
-		});
-
-		println!("usage: {entry}");
-
-		let file = OpenOptions::new()
-			.create(true)
-			.append(true)
-			.open(self.config.data_dir.join("usage.jsonl"))
-			.await;
-
-		let written = match file {
-			Ok(mut file) => file.write_all(format!("{entry}\n").as_bytes()).await,
-			Err(error) => Err(error),
-		};
-
-		if let Err(error) = written {
-			eprintln!("Could not write usage log: {error}");
-		}
-	}
-}
-
-/// Totals from `usage.jsonl` over the last 24 hours.
-pub async fn usage_summary(data_dir: &std::path::Path) -> String {
-	let since = SystemTime::now()
-		.duration_since(UNIX_EPOCH)
-		.map(|d| d.as_secs().saturating_sub(24 * 60 * 60))
-		.unwrap_or_default();
-
-	let log = fs::read_to_string(data_dir.join("usage.jsonl"))
-		.await
-		.unwrap_or_default();
-
-	let entries: Vec<Value> = log
-		.lines()
-		.filter_map(|line| serde_json::from_str::<Value>(line).ok())
-		.filter(|entry| entry["time"].as_u64().is_some_and(|time| time >= since))
-		.collect();
-
-	let sum = |key: &str| entries.iter().filter_map(|entry| entry[key].as_u64()).sum::<u64>();
-	let max_turns = entries
-		.iter()
-		.filter_map(|entry| entry["turns"].as_u64())
-		.max()
-		.unwrap_or(0);
-	let cost: f64 = entries
-		.iter()
-		.filter_map(|entry| entry["api_equivalent_usd"].as_f64())
-		.sum();
-
-	format!(
-		"**Last 24 hours**\nMessages: {}\nTurns: {} total, {max_turns} max for one message\nWeb searches: {}\nTokens: {} in, {} cached, {} out\nAPI-equivalent cost: ${cost:.3} (covered by the subscription)",
-		entries.len(),
-		sum("turns"),
-		sum("web_searches"),
-		sum("input_tokens") + sum("cache_write_tokens"),
-		sum("cache_read_tokens"),
-		sum("output_tokens"),
-	)
 }
